@@ -1,6 +1,11 @@
 // nu-usage bridge — attributed per-app network usage via WinRT.
 // Exports NuReadUsage(sentBuf, recvBuf, idBuf, idChars, capacity) -> count or <0.
 // Item i: id = idBuf + i*idChars (UTF-16, NUL-terminated).
+//
+// Usage comes from the connection profile Windows considers «the Internet» one. When there is none (the
+// network is offline, or Windows has not detected Internet access: captive portals, filtered or local-only
+// networks), every connection profile is read instead, so the usage of the networks the machine does use
+// still shows up.
 #include <windows.h>
 #include <roapi.h>
 #include <wrl.h>
@@ -17,32 +22,15 @@ using namespace ABI::Windows::Networking::Connectivity;
 typedef IAsyncOperation<IVectorView<AttributedNetworkUsage*>*> UsageOp;
 typedef IAsyncOperationCompletedHandler<IVectorView<AttributedNetworkUsage*>*> UsageDone;
 
-extern "C" __declspec(dllexport) int __stdcall NuReadUsage(
-    long long startTicks, long long endTicks,
-    UINT64* sentBuf, UINT64* recvBuf, wchar_t* idBuf, int idChars, int capacity)
+// Appends the attributed usage of one profile after the first `count` items; returns S_OK or the failure.
+static HRESULT AppendProfileUsage(IConnectionProfile* prof, DateTime s, DateTime e,
+    UINT64* sentBuf, UINT64* recvBuf, wchar_t* idBuf, int idChars, int capacity, int* count)
 {
-    RoInitializeWrapper init(RO_INIT_MULTITHREADED);
-    if (FAILED(init)) return (int)(HRESULT)init;
-
-    ComPtr<INetworkInformationStatics> statics;
-    HRESULT hr = RoGetActivationFactory(
-        HStringReference(RuntimeClass_Windows_Networking_Connectivity_NetworkInformation).Get(),
-        IID_PPV_ARGS(&statics));
-    if (FAILED(hr)) return hr;
-
-    ComPtr<IConnectionProfile> prof;
-    hr = statics->GetInternetConnectionProfile(&prof);
-    if (FAILED(hr) || !prof) return FAILED(hr) ? hr : E_FAIL;
-
     ComPtr<IConnectionProfile3> p3;
-    hr = prof->QueryInterface(IID_PPV_ARGS(&p3));
+    HRESULT hr = prof->QueryInterface(IID_PPV_ARGS(&p3));
     if (FAILED(hr)) return hr;
 
-    DateTime s, e;
-    s.UniversalTime = (UINT64)startTicks;
-    e.UniversalTime = (UINT64)endTicks;
     NetworkUsageStates st{};
-
     ComPtr<UsageOp> op;
     hr = p3->GetAttributedNetworkUsageAsync(s, e, st, &op);
     if (FAILED(hr) || !op) return FAILED(hr) ? hr : E_FAIL;
@@ -63,8 +51,7 @@ extern "C" __declspec(dllexport) int __stdcall NuReadUsage(
     hr = vec->get_Size(&n);
     if (FAILED(hr)) return hr;
 
-    int count = 0;
-    for (unsigned i = 0; i < n && count < capacity; i++) {
+    for (unsigned i = 0; i < n && *count < capacity; i++) {
         ComPtr<IAttributedNetworkUsage> u;
         if (FAILED(vec->GetAt(i, &u)) || !u) continue;
         UINT64 sent = 0, recv = 0;
@@ -74,7 +61,7 @@ extern "C" __declspec(dllexport) int __stdcall NuReadUsage(
         u->get_AttributionId(id.GetAddressOf());
         UINT32 len = 0;
         PCWSTR s2 = id.GetRawBuffer(&len);
-        wchar_t* dst = idBuf + (size_t)count * idChars;
+        wchar_t* dst = idBuf + (size_t)*count * idChars;
         if (s2 && len) {
             if ((int)len >= idChars) len = idChars - 1;
             memcpy(dst, s2, len * sizeof(wchar_t));
@@ -82,10 +69,63 @@ extern "C" __declspec(dllexport) int __stdcall NuReadUsage(
         } else {
             dst[0] = 0;
         }
-        sentBuf[count] = sent;
-        recvBuf[count] = recv;
-        count++;
+        sentBuf[*count] = sent;
+        recvBuf[*count] = recv;
+        (*count)++;
     }
+    return S_OK;
+}
+
+extern "C" __declspec(dllexport) int __stdcall NuReadUsage(
+    long long startTicks, long long endTicks,
+    UINT64* sentBuf, UINT64* recvBuf, wchar_t* idBuf, int idChars, int capacity)
+{
+    RoInitializeWrapper init(RO_INIT_MULTITHREADED);
+    if (FAILED(init)) return (int)(HRESULT)init;
+
+    ComPtr<INetworkInformationStatics> statics;
+    HRESULT hr = RoGetActivationFactory(
+        HStringReference(RuntimeClass_Windows_Networking_Connectivity_NetworkInformation).Get(),
+        IID_PPV_ARGS(&statics));
+    if (FAILED(hr)) return hr;
+
+    DateTime s, e;
+    s.UniversalTime = (UINT64)startTicks;
+    e.UniversalTime = (UINT64)endTicks;
+
+    int count = 0;
+    bool read = false;
+    HRESULT last = E_FAIL;
+
+    // 1. The profile Windows treats as the Internet connection.
+    ComPtr<IConnectionProfile> prof;
+    hr = statics->GetInternetConnectionProfile(&prof);
+    if (SUCCEEDED(hr) && prof) {
+        hr = AppendProfileUsage(prof.Get(), s, e, sentBuf, recvBuf, idBuf, idChars, capacity, &count);
+        if (SUCCEEDED(hr)) read = true; else last = hr;
+    } else if (FAILED(hr)) {
+        last = hr;
+    }
+
+    // 2. No such profile: every connection profile the machine has.
+    if (!read) {
+        ComPtr<IVectorView<ConnectionProfile*>> profiles;
+        hr = statics->GetConnectionProfiles(&profiles);
+        if (SUCCEEDED(hr) && profiles) {
+            unsigned n = 0;
+            profiles->get_Size(&n);
+            for (unsigned i = 0; i < n; i++) {
+                ComPtr<IConnectionProfile> p;
+                if (FAILED(profiles->GetAt(i, &p)) || !p) continue;
+                hr = AppendProfileUsage(p.Get(), s, e, sentBuf, recvBuf, idBuf, idChars, capacity, &count);
+                if (SUCCEEDED(hr)) read = true; else last = hr;
+            }
+        } else if (FAILED(hr)) {
+            last = hr;
+        }
+    }
+
+    if (!read) return last < 0 ? (int)last : (int)E_FAIL;
     return count;
 }
 

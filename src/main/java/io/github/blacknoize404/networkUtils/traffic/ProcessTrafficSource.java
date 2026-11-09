@@ -61,11 +61,11 @@ public interface ProcessTrafficSource {
         if (os.startsWith("windows")) {
             ProcessTrafficSource winRt = null;
             try {
-                WinRtUsage usage = new WinRtUsage();
-                usage.read();
-                winRt = usage;
+                // Only loading the bridge decides availability. A read can fail right now (offline, no network
+                // profile yet) and work a minute later: that must not mark the source unavailable for good.
+                winRt = new WinRtUsage();
             } catch (Throwable _) {
-                // No DLL or no service: the fallback may still work.
+                // No DLL: the fallback may still work.
             }
             ProcessTrafficSource eStats = WindowsEStats.create().orElse(null);
             List<ProcessTrafficSource> chain = new ArrayList<>();
@@ -128,7 +128,7 @@ public interface ProcessTrafficSource {
                     }
                     last = out;
                 } catch (IOException _) {
-                    it.remove();
+                    // A failed read is not forever: the candidate stays for the next one.
                 }
             }
             return last;
@@ -199,7 +199,6 @@ public interface ProcessTrafficSource {
             try (Arena arena = Arena.ofConfined()) {
                 long now = Instant.now().getEpochSecond();
                 long start = lastQuery == 0 ? now - 86_400 : lastQuery;
-                lastQuery = now;
 
                 MemorySegment sent = arena.allocate(JAVA_LONG, CAPACITY);
                 MemorySegment received = arena.allocate(JAVA_LONG, CAPACITY);
@@ -213,8 +212,10 @@ public interface ProcessTrafficSource {
                     throw new IOException("Cannot read the per-application usage", t);
                 }
                 if (n < 0) {
+                    // lastQuery stays where it was: the interval that could not be read is asked for again
                     throw new IOException("NuReadUsage failed with HRESULT " + Integer.toHexString(n));
                 }
+                lastQuery = now;
                 for (int i = 0; i < n; i++) {
                     String process = name(ids.getString((long) i * ID_CHARS * JAVA_SHORT.byteSize(),
                             StandardCharsets.UTF_16LE));

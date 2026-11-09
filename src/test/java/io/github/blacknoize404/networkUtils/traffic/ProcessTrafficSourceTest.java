@@ -15,6 +15,24 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 class ProcessTrafficSourceTest {
 
     @Test
+    void aFailedReadDoesNotDiscardTheSourceForTheRestOfTheRun() throws IOException {
+
+        // Sin red un momento (sin perfil de conexión) la lectura falla; al volver la red, la misma fuente sigue valiendo
+        AtomicInteger calls = new AtomicInteger();
+        ProcessTrafficSource flaky = () -> {
+            if (calls.getAndIncrement() == 0) {
+                throw new IOException("sin red");
+            }
+            return List.of(new ProcessTrafficSource.ProcessCounters("curl.exe", 10, 5));
+        };
+        ProcessTrafficSource chain = new ProcessTrafficSource.FallbackUsage(new java.util.ArrayList<>(List.of(flaky)));
+
+        assertTrue(chain.read().isEmpty());
+        assertEquals(1, chain.read().size());
+
+    }
+
+    @Test
     void readsProcessCountersOnWindows() {
 
         String os = System.getProperty("os.name", "").toLowerCase();
