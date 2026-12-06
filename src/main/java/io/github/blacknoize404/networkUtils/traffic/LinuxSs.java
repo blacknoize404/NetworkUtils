@@ -59,10 +59,51 @@ final class LinuxSs implements ProcessTrafficSource {
 
     }
 
-    @Override
-    public synchronized List<ProcessCounters> read() throws IOException {
+    /**
+     * The per-connection source: {@code ss -tinpH} (connected TCP sockets, no listeners) read into cumulative
+     * rows and turned into per-interval bytes. Sockets of other users keep their counters but come without
+     * process (empty name) unless the caller is privileged.
+     */
+    static Optional<ConnectionTrafficSource> connections() {
 
-        Process process = new ProcessBuilder("ss", "-tipnaH").start();
+        if (create().isEmpty()) {
+            return Optional.empty();
+        }
+        ConnectionDeltas deltas = new ConnectionDeltas();
+        Map<Integer, String> names = new HashMap<>();
+        return Optional.of(() -> deltas.update(connectionRows(run("ss", "-tinpH"),
+                pid -> names.computeIfAbsent(pid, LinuxSs::commName))));
+
+    }
+
+    /**
+     * The sockets of an {@code ss -ti[p]H} capture as cumulative per-connection rows: key local&gt;peer, the
+     * peer address without port, brackets or zone, and the process {@code ss} named (or {@code nameOf} the pid,
+     * or empty). Sockets without a peer address are skipped.
+     */
+    static List<ConnectionDeltas.Row> connectionRows(List<String> lines, java.util.function.IntFunction<String> nameOf) {
+
+        List<ConnectionDeltas.Row> rows = new ArrayList<>();
+        for (SocketRow row : parse(lines)) {
+            if (row.peer() == null) {
+                continue;
+            }
+            String peer = io.github.blacknoize404.networkUtils.connections.ConnectionParsers.splitEndpoint(row.peer())[0];
+            if (peer.equals("*")) {
+                continue;
+            }
+            String process = row.process() != null ? row.process() : row.pid() != null ? nameOf.apply(row.pid()) : "";
+            rows.add(new ConnectionDeltas.Row(row.local() + ">" + row.peer(), process, peer, "TCP",
+                    row.received(), row.sent()));
+        }
+        return rows;
+
+    }
+
+    /** Runs a command and returns its standard output, line by line. */
+    private static List<String> run(String... command) throws IOException {
+
+        Process process = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD).start();
         List<String> lines = new ArrayList<>();
         try (BufferedReader reader = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
             String line;
@@ -77,6 +118,14 @@ final class LinuxSs implements ProcessTrafficSource {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
+        return lines;
+
+    }
+
+    @Override
+    public synchronized List<ProcessCounters> read() throws IOException {
+
+        List<String> lines = run("ss", "-tipnaH");
 
         Map<String, long[]> now = new HashMap<>();
         for (SocketRow row : parse(lines)) {
@@ -132,7 +181,8 @@ final class LinuxSs implements ProcessTrafficSource {
      * line (state first, or {@code tcp} and then the state)
      * whose local and peer fields are {@code addr:port}; {@code bytes_sent}/{@code bytes_received} and the
      * {@code users:((…))} tag may sit on the same line or on indented
-     * continuations. Sockets without a byte counter or in LISTEN are skipped.
+     * continuations. Sockets without a byte counter or in LISTEN are skipped. Where the kernel has no
+     * {@code bytes_sent} (before 4.19), {@code bytes_acked} stands in for it.
      */
     static List<SocketRow> parse(List<String> lines) {
 
@@ -142,13 +192,17 @@ final class LinuxSs implements ProcessTrafficSource {
         String process = null;
         Integer pid = null;
         long sent = -1;
+        long acked = -1;
         long received = -1;
 
         for (String line : lines) {
             if (line.startsWith(" ") || line.startsWith("\t")) {
                 // Continuation of the current socket: info fields may live here.
             } else {
-                if (sent >= 0 || received >= 0) {
+                if (sent < 0) {
+                    sent = acked;
+                }
+                if (local != null && (sent >= 0 || received >= 0)) {
                     rows.add(new SocketRow(local, peer, Math.max(0, sent), Math.max(0, received), process, pid));
                 }
                 local = null;
@@ -156,6 +210,7 @@ final class LinuxSs implements ProcessTrafficSource {
                 process = null;
                 pid = null;
                 sent = -1;
+                acked = -1;
                 received = -1;
                 String[] f = line.trim().split("\\s+");
                 // Con -t solo, ss no escribe la columna Netid: «ESTAB 0 0 local peer»; con varios tipos de
@@ -172,6 +227,8 @@ final class LinuxSs implements ProcessTrafficSource {
             for (String token : line.split("\\s+")) {
                 if (token.startsWith("bytes_sent:")) {
                     sent = parse(token.substring("bytes_sent:".length()));
+                } else if (token.startsWith("bytes_acked:")) {
+                    acked = parse(token.substring("bytes_acked:".length()));
                 } else if (token.startsWith("bytes_received:")) {
                     received = parse(token.substring("bytes_received:".length()));
                 } else if (token.startsWith("users:")) {
@@ -182,6 +239,9 @@ final class LinuxSs implements ProcessTrafficSource {
                     }
                 }
             }
+        }
+        if (sent < 0) {
+            sent = acked;
         }
         if (local != null && (sent >= 0 || received >= 0)) {
             rows.add(new SocketRow(local, peer, Math.max(0, sent), Math.max(0, received), process, pid));

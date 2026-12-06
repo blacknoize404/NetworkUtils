@@ -1,5 +1,7 @@
 package io.github.blacknoize404.networkUtils.traffic;
 
+import io.github.blacknoize404.networkUtils.connections.ConnectionParsers;
+
 import java.io.IOException;
 import java.lang.foreign.Arena;
 import java.lang.foreign.FunctionDescriptor;
@@ -11,6 +13,7 @@ import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HexFormat;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -77,6 +80,8 @@ final class WindowsEStats implements ProcessTrafficSource {
     private final Map<String, long[]> totals = new HashMap<>();
     /** pid → executable name, so each process is resolved once. */
     private final Map<Integer, String> names = new HashMap<>();
+    /** Whether each read enables collection first; false only to test reading without elevation. */
+    private boolean enabling = true;
 
     private WindowsEStats() {
 
@@ -228,32 +233,14 @@ final class WindowsEStats implements ProcessTrafficSource {
     private void poll(Arena arena, MemorySegment row, boolean ipv6, MemorySegment enable, MemorySegment rw,
                       MemorySegment rod, Map<ByteBuffer, long[]> now) throws Throwable {
 
-        int state = row.get(JAVA_INT, ipv6 ? 48 : 0);
-        if (!countable(state)) {
+        long[] counters = counters(arena, row, ipv6, enable, rw, rod);
+        if (counters == null) {
             return;
         }
         int pid = row.get(JAVA_INT, ipv6 ? 52 : 20);
         ByteBuffer key = key(row, ipv6);
-
-        if (ipv6) {
-            // Las funciones esperan MIB_TCP6ROW (estado primero), no la fila con propietario de la tabla
-            MemorySegment plain = plain6(arena, row);
-            int _ = (int) setEStats6.invokeExact(plain, TCP_ESTATS_DATA, enable, 0, 1, 0);
-            if ((int) getEStats6.invokeExact(plain, TCP_ESTATS_DATA, rw, 0, 1,
-                    MemorySegment.NULL, 0, 0, rod, 0, ROD_SIZE) != 0) {
-                return;
-            }
-        } else {
-            // MIB_TCPROW_OWNER_PID empieza igual que MIB_TCPROW: sirve tal cual
-            int _ = (int) setEStats.invokeExact(row, TCP_ESTATS_DATA, enable, 0, 1, 0);
-            if ((int) getEStats.invokeExact(row, TCP_ESTATS_DATA, rw, 0, 1,
-                    MemorySegment.NULL, 0, 0, rod, 0, ROD_SIZE) != 0) {
-                return;
-            }
-        }
-
-        long sent = rod.get(JAVA_LONG, ROD_DATA_BYTES_OUT);
-        long received = rod.get(JAVA_LONG, ROD_DATA_BYTES_IN);
+        long received = counters[0];
+        long sent = counters[1];
         now.put(key, new long[]{received, sent});
 
         long[] before = seen.get(key);
@@ -263,6 +250,121 @@ final class WindowsEStats implements ProcessTrafficSource {
             totals.merge(process(pid), new long[]{dReceived, dSent},
                     (a, b) -> new long[]{a[0] + b[0], a[1] + b[1]});
         }
+
+    }
+
+    /**
+     * Enables collection on one row and reads its cumulative data bytes: {@code {received, sent}}, or
+     * {@code null} for rows that carry no data (listening, being deleted) or whose counters cannot be read.
+     */
+    private long[] counters(Arena arena, MemorySegment row, boolean ipv6, MemorySegment enable, MemorySegment rw,
+                            MemorySegment rod) throws Throwable {
+
+        int state = row.get(JAVA_INT, ipv6 ? 48 : 0);
+        if (!countable(state)) {
+            return null;
+        }
+        if (ipv6) {
+            // Las funciones esperan MIB_TCP6ROW (estado primero), no la fila con propietario de la tabla
+            MemorySegment plain = plain6(arena, row);
+            if (enabling) {
+                int _ = (int) setEStats6.invokeExact(plain, TCP_ESTATS_DATA, enable, 0, 1, 0);
+            }
+            if ((int) getEStats6.invokeExact(plain, TCP_ESTATS_DATA, rw, 0, 1,
+                    MemorySegment.NULL, 0, 0, rod, 0, ROD_SIZE) != 0) {
+                return null;
+            }
+        } else {
+            // MIB_TCPROW_OWNER_PID empieza igual que MIB_TCPROW: sirve tal cual
+            if (enabling) {
+                int _ = (int) setEStats.invokeExact(row, TCP_ESTATS_DATA, enable, 0, 1, 0);
+            }
+            if ((int) getEStats.invokeExact(row, TCP_ESTATS_DATA, rw, 0, 1,
+                    MemorySegment.NULL, 0, 0, rod, 0, ROD_SIZE) != 0) {
+                return null;
+            }
+        }
+        return new long[]{rod.get(JAVA_LONG, ROD_DATA_BYTES_IN), rod.get(JAVA_LONG, ROD_DATA_BYTES_OUT)};
+
+    }
+
+    /**
+     * Every TCP connection with readable counters, cumulative, with its process and remote address: the
+     * input of the per-connection source. Rows whose counters cannot be read are left out.
+     */
+    synchronized List<ConnectionDeltas.Row> connectionRows() {
+
+        List<ConnectionDeltas.Row> out = new ArrayList<>();
+        try (Arena arena = Arena.ofConfined()) {
+            MemorySegment enable = enableFlag(arena);
+            MemorySegment rw = arena.allocate(JAVA_INT);
+            MemorySegment rod = arena.allocate(ROD_SIZE);
+            for (int family : new int[]{AF_INET, AF_INET6}) {
+                boolean ipv6 = family == AF_INET6;
+                for (MemorySegment row : rows(arena, family)) {
+                    try {
+                        long[] counters = counters(arena, row, ipv6, enable, rw, rod);
+                        if (counters == null) {
+                            continue;
+                        }
+                        int pid = row.get(JAVA_INT, ipv6 ? 52 : 20);
+                        byte[] remote = ipv6
+                                ? row.asSlice(24, 16).toArray(java.lang.foreign.ValueLayout.JAVA_BYTE)
+                                : row.asSlice(12, 4).toArray(java.lang.foreign.ValueLayout.JAVA_BYTE);
+                        out.add(new ConnectionDeltas.Row(HexFormat.of().formatHex(key(row, ipv6).array()),
+                                process(pid), ConnectionParsers.address(remote), "TCP", counters[0], counters[1]));
+                    } catch (Throwable _) {
+                        // Una fila rebelde no invalida el resto de la tabla.
+                    }
+                }
+            }
+        }
+        return out;
+
+    }
+
+    /**
+     * The per-connection source of an elevated process; empty without administrator rights, where
+     * {@code SetPerTcpConnectionEStats} is denied.
+     */
+    static Optional<ConnectionTrafficSource> connections() {
+
+        try {
+            if (!elevated()) {
+                return Optional.empty();
+            }
+            WindowsEStats estats = new WindowsEStats();
+            if (!estats.probe()) {
+                return Optional.empty();
+            }
+            return Optional.of(perConnection(estats));
+        } catch (Throwable _) {
+            return Optional.empty();
+        }
+
+    }
+
+    /**
+     * A per-connection source that only reads ({@code GetPerTcpConnectionEStats}) and never enables
+     * collection: for checking whether counters can be read without elevation.
+     */
+    static ConnectionTrafficSource readOnlyConnections() {
+
+        WindowsEStats estats = new WindowsEStats();
+        estats.enabling = false;
+        return perConnection(estats);
+
+    }
+
+    /** Whether this process runs elevated (administrator token). */
+    static boolean isElevated() {
+        return elevated();
+    }
+
+    private static ConnectionTrafficSource perConnection(WindowsEStats estats) {
+
+        ConnectionDeltas deltas = new ConnectionDeltas();
+        return () -> deltas.update(estats.connectionRows());
 
     }
 

@@ -167,13 +167,47 @@ class path); without it Java prints a warning, and a future release will refuse 
 Like the latency service, samples are published from the sampling thread, so UI code must hop to its own
 thread.
 
+### Traffic per connection and local addresses
+
+Since 1.6, `ConnectionTrafficSource` reports the bytes each connection moved since the previous read, with
+its process and remote address, so the traffic with the local network (or with one application, such as
+a VPN client that would count everything twice) can be told apart from the adapter counters:
+
+```java
+ConnectionTrafficSource.Availability availability = ConnectionTrafficSource.probe();
+LocalNetworks local = LocalNetworks.of(LocalNetworks.parseRanges("203.0.113.0/24").ranges())
+        .withOwnAddresses(LocalNetworks.currentOwnAddresses());
+if (availability.isAvailable()) {
+    for (ConnectionTrafficSource.ConnectionBytes c : availability.source().read()) {
+        if (local.scope(c.remoteAddress()) == LocalNetworks.Scope.LOCAL) {
+            // c.received() and c.sent() never left the local network
+        }
+    }
+}
+```
+
+| System  | Source                                    | Needs                          | Measures      |
+|---------|-------------------------------------------|--------------------------------|---------------|
+| Windows | `GetPerTcpConnectionEStats`               | administrator (else `NEEDS_ADMINISTRATOR`) | TCP data bytes |
+| Linux   | `ss -tinpH` (`bytes_sent`/`bytes_received`) | nothing (process names of other users' sockets need root) | TCP |
+| macOS   | `nettop -x -L 1 -J bytes_in,bytes_out`    | nothing                        | TCP and UDP   |
+
+The first read only sets the reference. Connections that open and close between two reads are missed, and
+UDP is invisible on Windows and Linux. Without elevation Windows answers the EStats call but its counters
+stay at zero, so the source is reported unavailable rather than silently counting nothing.
+
+`LocalNetworks` classifies an address as `LOOPBACK` (this machine), `LOCAL` (RFC 1918, link-local,
+multicast, broadcast, ULA and any added range), `INTERNET` or `UNKNOWN`. The CGNAT range `100.64.0.0/10` is
+not local by default: it is the provider's side of the NAT. `IpRange` parses CIDR literals of both families
+without touching the DNS.
+
 ## Getting it
 
 ```xml
 <dependency>
     <groupId>io.github.blacknoize404</groupId>
     <artifactId>NetworkUtils</artifactId>
-    <version>1.3-RELEASE</version>
+    <version>1.6-RELEASE</version>
 </dependency>
 ```
 

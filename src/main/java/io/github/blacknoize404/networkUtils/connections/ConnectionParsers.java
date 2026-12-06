@@ -309,7 +309,7 @@ public final class ConnectionParsers {
     // ------------------------------------------------------------------ comunes
 
     /** Separa {@code host:puerto}, {@code [v6]:puerto} y {@code *:*}; quita el {@code %interfaz}. */
-    static String[] splitEndpoint(String endpoint) {
+    public static String[] splitEndpoint(String endpoint) {
 
         String host;
         String port;
