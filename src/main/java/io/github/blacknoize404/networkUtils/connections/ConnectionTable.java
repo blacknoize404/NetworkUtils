@@ -12,8 +12,11 @@ import java.util.concurrent.TimeUnit;
  * <ul>
  *     <li>Windows: las tablas de {@code iphlpapi} ({@code GetExtendedTcpTable}/{@code GetExtendedUdpTable})
  *     por FFM, y {@code tasklist /svc} para el nombre de los servicios.</li>
- *     <li>Linux: {@code ss -tunapH} (sin privilegios no se ve el proceso de los sockets ajenos).</li>
- *     <li>macOS: {@code lsof -nP -iTCP -iUDP}.</li>
+ *     <li>Linux: {@code /proc/net/{tcp,tcp6,udp,udp6}} y los descriptores de {@code /proc/PID/fd}; sin
+ *     privilegios los sockets de otros usuarios quedan sin proceso y marcados con {@link Connection#otherUser()}.
+ *     Si {@code /proc/net} no se puede leer, {@code ss -tunapH}.</li>
+ *     <li>macOS: {@code lsof -nP -iTCP -iUDP} (con la ruta del ejecutable por {@link ProcessHandle}); sin
+ *     {@code lsof}, {@code netstat -an}, que no dice los procesos.</li>
  * </ul>
  * Cada llamada a {@link #snapshot()} lee el estado actual; es lenta (decenas de ms) y debe ir fuera del hilo de la UI.
  */
@@ -37,9 +40,24 @@ public interface ConnectionTable {
             return new WindowsConnections();
         }
         if (os.contains("mac")) {
-            return () -> sorted(ConnectionParsers.parseLsof(run("lsof", "-nP", "-iTCP", "-iUDP", "-FpcPnT")));
+            if (hasLsof()) {
+                return () -> LinuxConnections.withExecutables(
+                        ConnectionParsers.parseLsof(run("lsof", "-nP", "-iTCP", "-iUDP", "-FpcPnT")));
+            }
+            return () -> sorted(ConnectionParsers.parseMacNetstat(run("netstat", "-an")));
         }
-        return () -> sorted(ConnectionParsers.parseSs(run("ss", "-tunapH")));
+        return new LinuxConnections();
+
+    }
+
+    private static boolean hasLsof() {
+
+        for (String dir : new String[]{"/usr/sbin", "/usr/bin", "/sbin", "/bin"}) {
+            if (java.nio.file.Files.isExecutable(java.nio.file.Path.of(dir, "lsof"))) {
+                return true;
+            }
+        }
+        return false;
 
     }
 

@@ -306,6 +306,208 @@ public final class ConnectionParsers {
         return host.indexOf(':') >= 0 ? "::" : "0.0.0.0";
     }
 
+    // ------------------------------------------------------------------ macOS: netstat (sin lsof)
+
+    /**
+     * {@code netstat -an} de macOS, cuando no hay {@code lsof}: sin procesos. Las direcciones llevan el puerto
+     * tras el último punto: {@code tcp4 0 0 192.168.1.5.52341 17.57.146.20.5223 ESTABLISHED},
+     * {@code tcp46 0 0 *.80 *.* LISTEN}, {@code udp6 0 0 fe80::1%lo0.123 *.*}.
+     */
+    public static List<Connection> parseMacNetstat(String output) {
+
+        List<Connection> connections = new ArrayList<>();
+        for (String line : output.split("\\R")) {
+            String[] cols = line.trim().split("\\s+");
+            if (cols.length < 5) {
+                continue;
+            }
+            String proto = cols[0].toLowerCase(Locale.ROOT);
+            boolean tcp = proto.startsWith("tcp");
+            if (!tcp && !proto.startsWith("udp")) {
+                continue;
+            }
+            boolean v6 = proto.endsWith("6");
+            String[] local = splitDotted(cols[3], v6);
+            String[] remote = splitDotted(cols[4], v6);
+            if (tcp) {
+                boolean listening = cols.length > 5 && cols[5].equalsIgnoreCase("LISTEN");
+                connections.add(new Connection(Connection.TCP, local[0], parsePort(local[1]),
+                        listening ? wildcardFor(local[0]) : remote[0], listening ? 0 : parsePort(remote[1]),
+                        cols.length > 5 ? macState(cols[5]) : "", -1, "", null));
+            } else {
+                connections.add(new Connection(Connection.UDP, local[0], parsePort(local[1]), "*", -1, "", -1, "", null));
+            }
+        }
+        return connections;
+
+    }
+
+    /** {@code 10.0.0.2.443} → {@code [10.0.0.2, 443]}; {@code *.*} → {@code [*, *]}; el comodín sigue la familia. */
+    private static String[] splitDotted(String endpoint, boolean v6) {
+
+        int dot = endpoint.lastIndexOf('.');
+        String host = dot >= 0 ? endpoint.substring(0, dot) : endpoint;
+        String port = dot >= 0 ? endpoint.substring(dot + 1) : "*";
+        int scope = host.indexOf('%');
+        if (scope >= 0) {
+            host = host.substring(0, scope);
+        }
+        if (host.equals("*")) {
+            host = v6 ? "::" : "0.0.0.0";
+        }
+        return new String[]{host, port};
+
+    }
+
+    private static String macState(String state) {
+
+        return switch (state.toUpperCase(Locale.ROOT)) {
+            case "LISTEN" -> "LISTENING";
+            case "SYN_RCVD" -> "SYN_RECEIVED";
+            default -> state.toUpperCase(Locale.ROOT);
+        };
+
+    }
+
+    // ------------------------------------------------------------------ Linux: /proc/net
+
+    /** Un socket de {@code /proc/net/tcp} y familia, antes de saber de qué proceso es. */
+    public record ProcSocket(String protocol, String localHost, int localPort, String remoteHost, int remotePort,
+                             String state, long uid, long inode) {
+    }
+
+    /**
+     * {@code /proc/net/tcp}, {@code tcp6}, {@code udp} o {@code udp6}: una cabecera y una línea por socket,
+     * {@code 0: 0100007F:0277 00000000:0000 0A 00000000:00000000 00:00000000 00000000 0 0 23456 1 ...}.
+     * Las direcciones van en hexadecimal con cada palabra de 32 bits en el orden del procesador (little endian
+     * en x86 y ARM); el estado es el código TCP del núcleo.
+     */
+    public static List<ProcSocket> parseProcNet(String content, String protocol) {
+
+        List<ProcSocket> sockets = new ArrayList<>();
+        boolean udp = Connection.UDP.equals(protocol);
+        for (String line : content.split("\\R")) {
+            String[] cols = line.trim().split("\\s+");
+            if (cols.length < 10 || !cols[0].endsWith(":")) {
+                continue;
+            }
+            String[] local = hexEndpoint(cols[1]);
+            String[] remote = hexEndpoint(cols[2]);
+            if (local == null || remote == null) {
+                continue;
+            }
+            int state;
+            try {
+                state = Integer.parseInt(cols[3], 16);
+            } catch (NumberFormatException e) {
+                continue;
+            }
+            long uid = parseLong(cols[7]);
+            long inode = parseLong(cols[9]);
+            if (udp) {
+                sockets.add(new ProcSocket(protocol, local[0], Integer.parseInt(local[1]), "*", -1, "", uid, inode));
+            } else {
+                sockets.add(new ProcSocket(protocol, local[0], Integer.parseInt(local[1]),
+                        remote[0], Integer.parseInt(remote[1]), procTcpState(state), uid, inode));
+            }
+        }
+        return sockets;
+
+    }
+
+    /** {@code 0100007F:0050} → {@code [127.0.0.1, 80]}; null si no se entiende. */
+    static String @org.jetbrains.annotations.Nullable [] hexEndpoint(String text) {
+
+        int colon = text.indexOf(':');
+        if (colon < 0) {
+            return null;
+        }
+        String hex = text.substring(0, colon);
+        if (hex.length() != 8 && hex.length() != 32) {
+            return null;
+        }
+        try {
+            byte[] bytes = new byte[hex.length() / 2];
+            // Cada palabra de 32 bits está escrita en el orden del procesador: se dan la vuelta sus 4 bytes
+            for (int word = 0; word < bytes.length / 4; word++) {
+                for (int i = 0; i < 4; i++) {
+                    int at = word * 8 + (3 - i) * 2;
+                    bytes[word * 4 + i] = (byte) Integer.parseInt(hex.substring(at, at + 2), 16);
+                }
+            }
+            int port = Integer.parseInt(text.substring(colon + 1), 16);
+            return new String[]{address(bytes), String.valueOf(port)};
+        } catch (NumberFormatException | StringIndexOutOfBoundsException e) {
+            return null;
+        }
+
+    }
+
+    /** El estado TCP del núcleo de Linux ({@code include/net/tcp_states.h}) con los nombres de Windows. */
+    public static String procTcpState(int state) {
+
+        return switch (state) {
+            case 0x01 -> "ESTABLISHED";
+            case 0x02 -> "SYN_SENT";
+            case 0x03 -> "SYN_RECEIVED";
+            case 0x04 -> "FIN_WAIT_1";
+            case 0x05 -> "FIN_WAIT_2";
+            case 0x06 -> "TIME_WAIT";
+            case 0x07 -> "CLOSED";
+            case 0x08 -> "CLOSE_WAIT";
+            case 0x09 -> "LAST_ACK";
+            case 0x0A -> "LISTENING";
+            case 0x0B -> "CLOSING";
+            default -> "UNKNOWN";
+        };
+
+    }
+
+    /** El inodo del destino de un descriptor de {@code /proc/PID/fd}: {@code socket:[12345]} → 12345; -1 si no es un socket. */
+    public static long socketInode(String linkTarget) {
+
+        if (linkTarget == null || !linkTarget.startsWith("socket:[") || !linkTarget.endsWith("]")) {
+            return -1;
+        }
+        return parseLong(linkTarget.substring(8, linkTarget.length() - 1));
+
+    }
+
+    /** El uid real de la línea {@code Uid:} de {@code /proc/self/status}; -1 si no está. */
+    public static long parseStatusUid(String status) {
+
+        for (String line : status.split("\\R")) {
+            if (line.startsWith("Uid:")) {
+                String[] cols = line.substring(4).trim().split("\\s+");
+                return cols.length > 0 ? parseLong(cols[0]) : -1;
+            }
+        }
+        return -1;
+
+    }
+
+    /**
+     * Une los sockets con sus procesos: el de {@code owners} (inodo → proceso) si se conoce; si no, y el socket
+     * es de otro usuario, se marca como tal; si no, queda sin proceso (los de TIME_WAIT no tienen inodo).
+     */
+    public static List<Connection> joinProcSockets(List<ProcSocket> sockets, Map<Long, ProcessInfo> owners, long myUid) {
+
+        List<Connection> connections = new ArrayList<>(sockets.size());
+        for (ProcSocket s : sockets) {
+            ProcessInfo owner = s.inode() > 0 ? owners.get(s.inode()) : null;
+            boolean other = owner == null && s.inode() > 0 && myUid >= 0 && s.uid() != myUid;
+            connections.add(new Connection(s.protocol(), s.localHost(), s.localPort(), s.remoteHost(), s.remotePort(),
+                    s.state(), owner == null ? -1 : owner.pid(), owner == null ? "" : owner.name(),
+                    owner == null ? null : owner.executable(), other));
+        }
+        return connections;
+
+    }
+
+    /** Un proceso de {@code /proc}: su número, su nombre ({@code comm}) y su ejecutable si se puede leer. */
+    public record ProcessInfo(long pid, String name, @org.jetbrains.annotations.Nullable String executable) {
+    }
+
     // ------------------------------------------------------------------ comunes
 
     /** Separa {@code host:puerto}, {@code [v6]:puerto} y {@code *:*}; quita el {@code %interfaz}. */

@@ -6,13 +6,9 @@ import java.io.BufferedReader;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.InputStreamReader;
-import java.net.HttpURLConnection;
-import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.time.YearMonth;
 import java.util.Arrays;
 import java.util.Locale;
 import java.util.function.LongConsumer;
@@ -29,10 +25,8 @@ import java.util.zip.GZIPInputStream;
 public final class IpCountryDatabase {
 
     /** La atribución que la licencia pide mostrar junto a los datos. */
-    public static final String ATTRIBUTION = "IP Geolocation by DB-IP";
-    public static final String ATTRIBUTION_URL = "https://db-ip.com";
-
-    private static final String URL_PATTERN = "https://download.db-ip.com/free/dbip-country-lite-%d-%02d.csv.gz";
+    public static final String ATTRIBUTION = DbIp.ATTRIBUTION;
+    public static final String ATTRIBUTION_URL = DbIp.ATTRIBUTION_URL;
 
     // IPv4: rangos como enteros sin signo en long
     private final long[] v4Start;
@@ -61,52 +55,13 @@ public final class IpCountryDatabase {
 
     /**
      * Baja la base del mes (o la del mes anterior si la de este todavía no está) a {@code target},
-     * pasando por un archivo temporal para no dejar uno a medias.
+     * pasando por un archivo temporal para no dejar uno a medias. Es
+     * {@code DbIp.download(DbIp.Product.COUNTRY, target, null, progress)}.
      *
      * @param progress recibe los bytes bajados hasta el momento (puede ser null)
      */
     public static void download(Path target, @Nullable LongConsumer progress) throws IOException, InterruptedException {
-
-        // HttpURLConnection y no HttpClient: este abre un pipe de loopback que algunos entornos bloquean
-        YearMonth month = YearMonth.now();
-        IOException last = null;
-        for (int i = 0; i < 2; i++, month = month.minusMonths(1)) {
-            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            URI uri = URI.create(String.format(Locale.ROOT, URL_PATTERN, month.getYear(), month.getMonthValue()));
-            HttpURLConnection connection = (HttpURLConnection) uri.toURL().openConnection();
-            connection.setConnectTimeout(15_000);
-            connection.setReadTimeout(60_000);
-            connection.setInstanceFollowRedirects(true);
-            int status = connection.getResponseCode();
-            if (status != 200) {
-                connection.disconnect();
-                last = new IOException("HTTP " + status + " " + uri);
-                continue;
-            }
-            Files.createDirectories(target.toAbsolutePath().getParent());
-            Path partial = target.resolveSibling(target.getFileName() + ".part");
-            try (InputStream in = connection.getInputStream(); var out = Files.newOutputStream(partial)) {
-                byte[] buffer = new byte[64 * 1024];
-                long total = 0;
-                int n;
-                while ((n = in.read(buffer)) > 0) {
-                    if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-                    out.write(buffer, 0, n);
-                    total += n;
-                    if (progress != null) progress.accept(total);
-                }
-            } finally {
-                connection.disconnect();
-            }
-            // Que de verdad sea un gzip legible antes de reemplazar la base anterior
-            try (InputStream check = new GZIPInputStream(Files.newInputStream(partial))) {
-                check.read();
-            }
-            Files.move(partial, target, StandardCopyOption.REPLACE_EXISTING);
-            return;
-        }
-        throw last;
-
+        DbIp.download(DbIp.Product.COUNTRY, target, null, progress);
     }
 
     /** Lee una base bajada con {@link #download} ({@code .csv.gz}) o un CSV sin comprimir. */

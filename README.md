@@ -201,13 +201,36 @@ multicast, broadcast, ULA and any added range), `INTERNET` or `UNKNOWN`. The CGN
 not local by default: it is the provider's side of the NAT. `IpRange` parses CIDR literals of both families
 without touching the DNS.
 
+### City and ASN of an address
+
+Since 1.7, besides the country database, the free DB-IP «City Lite» and «ASN Lite» databases (CC BY 4.0:
+show `DbIp.ATTRIBUTION`) can be downloaded and queried. They are large, so instead of being loaded on the
+heap they are converted once into a compact binary index (sorted fixed-size ranges plus deduplicated labels)
+that is memory-mapped and searched with a binary search:
+
+```java
+Path csv = dir.resolve(DbIp.Product.CITY.fileName());
+DbIp.download(DbIp.Product.CITY, csv, DbIp.edition(csv), null); // null when there is no newer edition
+try (IpCityDatabase cities = IpCityDatabase.open(csv, DbIp.indexFile(csv))) {
+    IpCityDatabase.Location where = cities.location("8.8.8.8"); // US, California, Mountain View
+}
+```
+
+`DbIp.isDue(file, YearMonth.now())` tells whether a downloaded database has an older edition than the
+current month (DB-IP publishes monthly). The index rebuilds itself when the CSV changes; on Windows a mapped
+index cannot be replaced, so close the database before rebuilding it.
+
+On Linux the connection table now reads `/proc/net/{tcp,tcp6,udp,udp6}` and maps socket inodes through
+`/proc/PID/fd`; sockets of other users that cannot be inspected without privileges are flagged with
+`Connection.otherUser()`. On macOS, without `lsof`, `netstat -an` is used (without processes).
+
 ## Getting it
 
 ```xml
 <dependency>
     <groupId>io.github.blacknoize404</groupId>
     <artifactId>NetworkUtils</artifactId>
-    <version>1.6-RELEASE</version>
+    <version>1.7-RELEASE</version>
 </dependency>
 ```
 

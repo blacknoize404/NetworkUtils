@@ -16,6 +16,8 @@ import org.jetbrains.annotations.Nullable;
  * @param application el nombre que se muestra: el servicio para los procesos que alojan servicios
  *                    ({@code Dnscache}), si no el ejecutable ({@code chrome.exe})
  * @param executable  la ruta completa del ejecutable, si se pudo leer (para el icono)
+ * @param otherUser   el socket es de un proceso de otro usuario que no se puede consultar sin privilegios
+ *                    (Linux): no hay ni proceso ni aplicación, pero se sabe por qué
  */
 public record Connection(String protocol,
                          String localHost, int localPort,
@@ -23,10 +25,22 @@ public record Connection(String protocol,
                          String state,
                          long pid,
                          String application,
-                         @Nullable String executable) {
+                         @Nullable String executable,
+                         boolean otherUser) {
 
     public static final String TCP = "TCP";
     public static final String UDP = "UDP";
+
+    /** Una conexión de un proceso conocido o sin proceso (no de otro usuario). */
+    public Connection(String protocol, String localHost, int localPort, String remoteHost, int remotePort,
+                      String state, long pid, String application, @Nullable String executable) {
+        this(protocol, localHost, localPort, remoteHost, remotePort, state, pid, application, executable, false);
+    }
+
+    /** La misma conexión con la ruta del ejecutable. */
+    public Connection withExecutable(@Nullable String path) {
+        return new Connection(protocol, localHost, localPort, remoteHost, remotePort, state, pid, application, path, otherUser);
+    }
 
     /** La dirección local lista para mostrar: {@code 0.0.0.0:135}, {@code [::]:135}. */
     public String local() {
